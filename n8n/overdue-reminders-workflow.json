@@ -1,0 +1,244 @@
+{
+  "name": "LendLoop - Overdue Reminders Workflow",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * *"
+            }
+          ]
+        }
+      },
+      "id": "node-daily-schedule",
+      "name": "Daily 9AM Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [180, 300]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Fail closed if required environment variables are missing or invalid.\nconst convexHttpUrl = typeof $env.CONVEX_HTTP_URL === 'string'\n  ? $env.CONVEX_HTTP_URL.trim().replace(/\\/+$/, '')\n  : '';\nconst secret = typeof $env.N8N_SHARED_SECRET === 'string'\n  ? $env.N8N_SHARED_SECRET.trim()\n  : '';\n\nif (!convexHttpUrl || !/^https?:\\/\\//.test(convexHttpUrl)) {\n  throw new Error('Server misconfigured: CONVEX_HTTP_URL must be set to a valid http(s) URL');\n}\n\nif (!secret) {\n  throw new Error('Server misconfigured: N8N_SHARED_SECRET is not set');\n}\n\n// Never place N8N_SHARED_SECRET in item JSON so secrets never persist in execution logs.\nreturn [{ json: { convexHttpUrl } }];"
+      },
+      "id": "node-validate-config",
+      "name": "Validate Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [400, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.CONVEX_HTTP_URL.replace(/\\/+$/, '') }}/api/overdue-loans",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.N8N_SHARED_SECRET }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "node-fetch-overdue",
+      "name": "Fetch Overdue Loans from Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "position": [630, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-has-overdue",
+              "leftValue": "={{ Boolean($json.success && Array.isArray($json.data) && $json.data.length > 0) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-has-overdue",
+      "name": "Has Overdue Loans?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [870, 300]
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "data",
+        "options": {}
+      },
+      "id": "node-split-items",
+      "name": "Split Overdue List",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [1110, 260]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Dispatch overdue reminder BEFORE writing back to Convex.\n// Swap this mock/log step with SMTP / Resend / SendGrid / Slack when deploying.\nconst loanId = String($json.loanId ?? '');\nif (!loanId) {\n  throw new Error('Overdue loan item is missing loanId');\n}\n\nconst reminderNumber = (Number($json.reminderCount) || 0) + 1;\nconst toolName = String($json.toolName ?? 'Tool');\nconst dueDate = String($json.dueDate ?? '');\nconst borrowerName = String($json.borrowerName ?? 'borrower');\nconst lenderName = String($json.lenderName ?? 'owner');\n\n// Mask email before writing to logs to minimize PII exposure.\nconst rawEmail = typeof $json.borrowerEmail === 'string' ? $json.borrowerEmail.trim() : '';\nconst maskedEmail = rawEmail.includes('@')\n  ? `${rawEmail[0]}***@${rawEmail.split('@')[1]}`\n  : 'unknown';\n\nconst sentAt = new Date().toISOString();\n\nconsole.log(JSON.stringify({\n  level: 'info',\n  type: 'lendloop.overdue_reminder',\n  channel: 'mock-log',\n  loanId,\n  toolName,\n  dueDate,\n  reminderNumber,\n  recipientMasked: maskedEmail,\n  notificationDispatched: true,\n  sentAt,\n}));\n\nreturn {\n  json: {\n    loanId,\n    toolName,\n    dueDate,\n    borrowerName,\n    lenderName,\n    reminderNumber,\n    notificationDispatched: true,\n    sentAt,\n  },\n};"
+      },
+      "id": "node-dispatch-notice",
+      "name": "Dispatch Overdue Notice (Mock/Log)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "position": [1350, 260]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Build deterministic daily idempotency key and HMAC-SHA256 signature over exact raw JSON.\n// Requires NODE_FUNCTION_ALLOW_BUILTIN=crypto and N8N_BLOCK_ENV_ACCESS_IN_NODE=false.\nconst crypto = require('crypto');\n\nconst secret = typeof $env.N8N_SHARED_SECRET === 'string' ? $env.N8N_SHARED_SECRET.trim() : '';\nif (!secret) {\n  throw new Error('Server misconfigured: N8N_SHARED_SECRET is not set');\n}\n\nconst loanId = String($json.loanId ?? '');\nif (!loanId) {\n  throw new Error('Cannot build callback payload: missing loanId');\n}\n\nconst todayStr = new Date().toISOString().slice(0, 10);\nconst reminderNumber = Number($json.reminderNumber) || 1;\nconst borrowerName = String($json.borrowerName ?? 'borrower');\n\nconst idempotencyKey = `overdue-${loanId}-${todayStr}`;\nconst summaryMessage = `Overdue reminder #${reminderNumber} sent to ${borrowerName}`;\nconst payloadString = JSON.stringify({ loanId, idempotencyKey, summaryMessage });\nconst signature = crypto.createHmac('sha256', secret).update(payloadString, 'utf8').digest('hex');\n\n// Return only minimal callback fields; never include raw emails or the shared secret.\nreturn {\n  json: {\n    loanId,\n    idempotencyKey,\n    summaryMessage,\n    payloadString,\n    signature,\n  },\n};"
+      },
+      "id": "node-sign-callback",
+      "name": "Build Idempotent Payload & Sign HMAC",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1600, 260]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_HTTP_URL.replace(/\\/+$/, '') }}/api/n8n/reminder-callback",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-N8N-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.payloadString }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "node-writeback",
+      "name": "Idempotent Write-Back to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "position": [1850, 260]
+    }
+  ],
+  "connections": {
+    "Daily 9AM Schedule": {
+      "main": [
+        [
+          {
+            "node": "Validate Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Config": {
+      "main": [
+        [
+          {
+            "node": "Fetch Overdue Loans from Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Overdue Loans from Convex": {
+      "main": [
+        [
+          {
+            "node": "Has Overdue Loans?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Overdue Loans?": {
+      "main": [
+        [
+          {
+            "node": "Split Overdue List",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Split Overdue List": {
+      "main": [
+        [
+          {
+            "node": "Dispatch Overdue Notice (Mock/Log)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dispatch Overdue Notice (Mock/Log)": {
+      "main": [
+        [
+          {
+            "node": "Build Idempotent Payload & Sign HMAC",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Idempotent Payload & Sign HMAC": {
+      "main": [
+        [
+          {
+            "node": "Idempotent Write-Back to Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": "REPLACE_WITH_IMPORTED_ERROR_WORKFLOW_ID"
+  }
+}

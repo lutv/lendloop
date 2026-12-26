@@ -1,0 +1,66 @@
+{
+  "name": "LendLoop - Error Handler Workflow",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "node-error-trigger",
+      "name": "On Workflow Error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Emit structured error telemetry without dumping raw payloads, headers, or secrets.\nconst rawMessage = String($json.execution?.error?.message ?? 'Unknown workflow error');\nconst sanitizedMessage = rawMessage\n  .replace(/Bearer\\s+\\S+/gi, 'Bearer [REDACTED]')\n  .replace(/[a-f0-9]{64}/gi, '[REDACTED_DIGEST]')\n  .slice(0, 500);\n\nconst record = {\n  level: 'error',\n  type: 'lendloop.workflow_error',\n  workflowId: $json.workflow?.id ?? null,\n  workflowName: $json.workflow?.name ?? 'unknown',\n  executionId: $json.execution?.id ?? null,\n  lastNodeExecuted: $json.execution?.lastNodeExecuted ?? null,\n  errorMessage: sanitizedMessage,\n  timestamp: new Date().toISOString(),\n};\n\nconsole.error(JSON.stringify(record));\n\nreturn { json: record };"
+      },
+      "id": "node-format-error",
+      "name": "Format & Log Structured Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [490, 300]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Optional alert sink placeholder (mock/log).\n// Swap this node with Slack, Discord, Email, or PagerDuty to notify operators.\nconst alert = {\n  channel: 'mock-log',\n  alerted: true,\n  workflowName: $json.workflowName,\n  executionId: $json.executionId,\n  lastNodeExecuted: $json.lastNodeExecuted,\n  timestamp: $json.timestamp,\n};\n\nconsole.error(JSON.stringify({\n  level: 'error',\n  type: 'lendloop.workflow_error_alert',\n  ...alert,\n}));\n\nreturn { json: alert };"
+      },
+      "id": "node-alert-sink",
+      "name": "Alert Sink (Mock/Log)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "position": [760, 300]
+    }
+  ],
+  "connections": {
+    "On Workflow Error": {
+      "main": [
+        [
+          {
+            "node": "Format & Log Structured Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format & Log Structured Error": {
+      "main": [
+        [
+          {
+            "node": "Alert Sink (Mock/Log)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  }
+}

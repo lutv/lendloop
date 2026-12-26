@@ -1,0 +1,235 @@
+{
+  "name": "LendLoop - Request Notification Workflow",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-request-event",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "node-webhook-in",
+      "name": "Convex Webhook In",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "webhookId": "7f3c9d1e-4b2a-4e8f-9c1d-2a6b8e5f0d11",
+      "position": [220, 320]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Verify incoming Convex webhook HMAC-SHA256 signature against exact raw request bytes.\n// Requires NODE_FUNCTION_ALLOW_BUILTIN=crypto and N8N_BLOCK_ENV_ACCESS_IN_NODE=false.\nconst crypto = require('crypto');\n\nconst secret = typeof $env.N8N_SHARED_SECRET === 'string' ? $env.N8N_SHARED_SECRET.trim() : '';\nconst allowedEvents = new Set([\n  'loan.created',\n  'loan.approved',\n  'loan.declined',\n  'loan.returned',\n]);\n\nconst items = $input.all();\nconst results = [];\n\nfor (let i = 0; i < items.length; i++) {\n  const item = items[i];\n\n  // Fail closed when shared secret is not configured (zero hardcoded fallback).\n  if (!secret) {\n    results.push({\n      json: {\n        valid: false,\n        statusCode: 500,\n        error: 'Server misconfigured: N8N_SHARED_SECRET is not set',\n      },\n    });\n    continue;\n  }\n\n  const headers = item.json && item.json.headers && typeof item.json.headers === 'object' ? item.json.headers : {};\n  const signatureEntry = Object.entries(headers).find(\n    ([key]) => key.toLowerCase() === 'x-lendloop-signature'\n  );\n  const incomingSignature = signatureEntry && typeof signatureEntry[1] === 'string'\n    ? signatureEntry[1].trim().toLowerCase()\n    : '';\n\n  // Require exact 64-char lowercase hex SHA-256 digest before Buffer allocation.\n  if (!/^[a-f0-9]{64}$/.test(incomingSignature)) {\n    results.push({\n      json: {\n        valid: false,\n        statusCode: 401,\n        error: 'Invalid HMAC signature',\n      },\n    });\n    continue;\n  }\n\n  // Read exact raw body bytes from Webhook rawBody: true binary attachment.\n  // getBinaryDataBuffer works across both in-memory and filesystem binary modes in n8n 1.x/2.x.\n  let rawBody;\n  if (item.binary && item.binary.data) {\n    if (this.helpers && typeof this.helpers.getBinaryDataBuffer === 'function') {\n      rawBody = await this.helpers.getBinaryDataBuffer(i, 'data');\n    } else if (typeof item.binary.data.data === 'string') {\n      rawBody = Buffer.from(item.binary.data.data, 'base64');\n    } else {\n      results.push({\n        json: {\n          valid: false,\n          statusCode: 400,\n          error: 'Unable to read raw request body',\n        },\n      });\n      continue;\n    }\n  } else if (typeof item.json?.rawBody === 'string') {\n    rawBody = Buffer.from(item.json.rawBody, 'utf8');\n  } else {\n    // Last-resort fallback only for manual test runs where webhook rawBody binary data is absent.\n    rawBody = Buffer.from(JSON.stringify(item.json?.body ?? item.json ?? {}), 'utf8');\n  }\n\n  const calculatedHex = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');\n  const incomingBuf = Buffer.from(incomingSignature, 'hex');\n  const calculatedBuf = Buffer.from(calculatedHex, 'hex');\n\n  if (incomingBuf.length !== calculatedBuf.length || !crypto.timingSafeEqual(incomingBuf, calculatedBuf)) {\n    results.push({\n      json: {\n        valid: false,\n        statusCode: 401,\n        error: 'Invalid HMAC signature',\n      },\n    });\n    continue;\n  }\n\n  // Parse the exact authenticated raw bytes rather than trusting pre-parsed body objects.\n  let payload;\n  try {\n    payload = JSON.parse(rawBody.toString('utf8'));\n  } catch {\n    results.push({\n      json: {\n        valid: false,\n        statusCode: 400,\n        error: 'Invalid JSON payload',\n      },\n    });\n    continue;\n  }\n\n  if (!payload || typeof payload !== 'object' || !allowedEvents.has(payload.event) || !payload.loanId) {\n    results.push({\n      json: {\n        valid: false,\n        statusCode: 400,\n        error: 'Invalid or unsupported event payload',\n      },\n    });\n    continue;\n  }\n\n  // Strict data minimization: pass only required notification fields downstream.\n  results.push({\n    json: {\n      valid: true,\n      event: String(payload.event),\n      loanId: String(payload.loanId),\n      toolName: String(payload.toolName ?? 'Tool'),\n      status: String(payload.status ?? ''),\n      borrowerClerkId: String(payload.borrowerClerkId ?? ''),\n      lenderClerkId: String(payload.lenderClerkId ?? ''),\n      dates: `${String(payload.startDate ?? '')} to ${String(payload.endDate ?? '')}`,\n    },\n  });\n}\n\nreturn results;"
+      },
+      "id": "node-verify-hmac",
+      "name": "Verify HMAC & Minimize Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [470, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-hmac-valid",
+              "leftValue": "={{$json.valid}}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-check-valid",
+      "name": "Is Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [720, 320]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, error: $json.error || 'Invalid HMAC signature' }) }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode || 401 }}"
+        }
+      },
+      "id": "node-respond-error",
+      "name": "Respond 401 / Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [980, 500]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-loan-created",
+              "leftValue": "={{$json.event}}",
+              "rightValue": "loan.created",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-router",
+      "name": "Route by Event",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [980, 240]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Structured mock/log notification step for tool owners (loan.created).\n// Swap this node with Email (SMTP/Resend/SendGrid) or Slack/Discord when deploying.\nconst record = {\n  channel: 'mock-log',\n  event: $json.event,\n  loanId: $json.loanId,\n  recipientClerkId: $json.lenderClerkId,\n  subject: `New borrow request: ${$json.toolName}`,\n  body: `A neighbor requested to borrow ${$json.toolName} (${$json.dates}). Current status: ${$json.status}.`,\n  delivered: true,\n  sentAt: new Date().toISOString(),\n};\n\nconsole.log(JSON.stringify({\n  level: 'info',\n  type: 'lendloop.notification',\n  channel: record.channel,\n  event: record.event,\n  loanId: record.loanId,\n  recipientClerkId: record.recipientClerkId,\n  delivered: record.delivered,\n  sentAt: record.sentAt,\n}));\n\nreturn { json: record };"
+      },
+      "id": "node-notify-owner",
+      "name": "Notify Owner (Mock/Log)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "position": [1250, 140]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Structured mock/log notification step for loan status updates (approved / declined / returned).\n// Swap this node with Email (SMTP/Resend/SendGrid) or Slack/Discord when deploying.\nlet recipientClerkId = $json.borrowerClerkId;\nlet subject = `Loan update: ${$json.toolName}`;\nlet body = `Your loan for ${$json.toolName} (${$json.dates}) is now ${$json.status}.`;\n\nif ($json.event === 'loan.approved') {\n  subject = `Borrow request approved: ${$json.toolName}`;\n  body = `Good news! Your request to borrow ${$json.toolName} (${$json.dates}) was approved.`;\n} else if ($json.event === 'loan.declined') {\n  subject = `Borrow request declined: ${$json.toolName}`;\n  body = `Your request to borrow ${$json.toolName} (${$json.dates}) was declined.`;\n} else if ($json.event === 'loan.returned') {\n  recipientClerkId = $json.lenderClerkId || $json.borrowerClerkId;\n  subject = `Tool return confirmed: ${$json.toolName}`;\n  body = `The loan for ${$json.toolName} (${$json.dates}) has been marked returned.`;\n}\n\nconst record = {\n  channel: 'mock-log',\n  event: $json.event,\n  loanId: $json.loanId,\n  recipientClerkId,\n  subject,\n  body,\n  delivered: true,\n  sentAt: new Date().toISOString(),\n};\n\nconsole.log(JSON.stringify({\n  level: 'info',\n  type: 'lendloop.notification',\n  channel: record.channel,\n  event: record.event,\n  loanId: record.loanId,\n  recipientClerkId: record.recipientClerkId,\n  delivered: record.delivered,\n  sentAt: record.sentAt,\n}));\n\nreturn { json: record };"
+      },
+      "id": "node-notify-borrower",
+      "name": "Notify Borrower / Party (Mock/Log)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "position": [1250, 340]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, event: $json.event, loanId: $json.loanId }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "node-respond-ok",
+      "name": "Respond 200 OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1520, 240]
+    }
+  ],
+  "connections": {
+    "Convex Webhook In": {
+      "main": [
+        [
+          {
+            "node": "Verify HMAC & Minimize Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify HMAC & Minimize Data": {
+      "main": [
+        [
+          {
+            "node": "Is Signature Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Signature Valid?": {
+      "main": [
+        [
+          {
+            "node": "Route by Event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401 / Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Event": {
+      "main": [
+        [
+          {
+            "node": "Notify Owner (Mock/Log)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Borrower / Party (Mock/Log)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Owner (Mock/Log)": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Borrower / Party (Mock/Log)": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": "REPLACE_WITH_IMPORTED_ERROR_WORKFLOW_ID"
+  }
+}
